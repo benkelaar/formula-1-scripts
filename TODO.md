@@ -2,10 +2,6 @@
 
 ## Later
 
-- Add the animation timeline and interpolation.
-- Add the static visual renderer.
-- Add FFmpeg video export, preview presets, render
-  metadata, and the final leaderboard hold.
 - Produce and review the final 1080p animation.
 - Revisit an interactive web application after the reusable data pipeline is
   stable.
@@ -30,3 +26,10 @@
 - Added the separate driver visual-reference dataset with stable names,
   nationality mapping, local licensed flags, accessible nationality colors,
   the orange Dutch palette entry, and a bundled variable font.
+- Added the deterministic animation timeline and configurable driver count.
+- Added the offline Matplotlib/Agg static renderer with local fonts and flags.
+- Added streamed FFmpeg export, preview and production presets, atomic render
+  metadata, and the final leaderboard hold and fade.
+- Added render-plan and throttled completed-frame progress reporting.
+- Made failed and interrupted renders reliably stop FFmpeg before temporary
+  output cleanup, preserving the original render error.

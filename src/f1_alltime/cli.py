@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
+from dataclasses import replace
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence, TextIO
 
 from .acquisition import AcquisitionError, JolpicaClient
 from .cache import CacheStore
@@ -17,6 +19,68 @@ from .identity import (
 )
 from .source_models import SourceValidationError
 from .scoring import build_rankings_from_cache, write_rankings
+from .render import (
+    FrameRenderer,
+    RenderValidationError,
+    build_timeline,
+    load_render_inputs,
+    load_render_settings,
+)
+from .video import VideoExportError, render_video
+
+
+class FrameProgress:
+    """Print throttled completed-frame progress for interactive CLI renders."""
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        stream: TextIO = sys.stdout,
+        interval_seconds: float = 1.0,
+        interactive: bool | None = None,
+    ) -> None:
+        self.clock = clock
+        self.stream = stream
+        self.interval_seconds = interval_seconds
+        self.interactive = (
+            bool(getattr(stream, "isatty", lambda: False)())
+            if interactive is None
+            else interactive
+        )
+        self.last_reported_at: float | None = None
+        self.previous_width = 0
+        self.line_open = False
+
+    def __call__(self, completed: int, total: int) -> None:
+        now = self.clock()
+        should_report = (
+            completed == 1
+            or completed == total
+            or self.last_reported_at is None
+            or now - self.last_reported_at >= self.interval_seconds
+        )
+        if not should_report:
+            return
+        percentage = 100 if total == 0 else int(completed * 100 / total)
+        message = f"rendered {completed}/{total} frames ({percentage}%)"
+        if self.interactive:
+            padded = message.ljust(self.previous_width)
+            ending = "\n" if completed == total else ""
+            self.stream.write(f"\r{padded}{ending}")
+            self.stream.flush()
+            self.previous_width = len(message)
+            self.line_open = completed != total
+        else:
+            print(message, file=self.stream, flush=True)
+        self.last_reported_at = now
+
+    def finish_line(self) -> None:
+        if not self.line_open:
+            return
+        self.stream.write("\n")
+        self.stream.flush()
+        self.line_open = False
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -58,6 +122,29 @@ def build_parser() -> argparse.ArgumentParser:
     identities.add_argument(
         "--asset-manifest", type=Path, default=Path("assets/manifest.json")
     )
+
+    render = subparsers.add_parser(
+        "render", help="Render the cumulative championship animation"
+    )
+    render.add_argument("--preset", choices=("preview", "production"), default="preview")
+    render.add_argument("--drivers", type=int)
+    render.add_argument("--from", dest="start_season", type=int)
+    render.add_argument("--to", dest="end_season", type=int)
+    render.add_argument("--width", type=int)
+    render.add_argument("--height", type=int)
+    render.add_argument("--fps", type=int)
+    render.add_argument("--intro-seconds", type=float)
+    render.add_argument("--transition-seconds", type=float)
+    render.add_argument("--settle-seconds", type=float)
+    render.add_argument("--final-hold-seconds", type=float)
+    render.add_argument("--fade-seconds", type=float)
+    render.add_argument("--rankings", type=Path, default=Path("data/derived/rankings.json"))
+    render.add_argument("--identities", type=Path, default=Path("data/normalized/drivers.json"))
+    render.add_argument("--render-config", type=Path, default=Path("config/render.toml"))
+    render.add_argument("--assets-root", type=Path, default=Path("."))
+    render.add_argument("--asset-manifest", type=Path, default=Path("assets/manifest.json"))
+    render.add_argument("--output", type=Path, default=Path("output/preview.mp4"))
+    render.add_argument("--manifest", type=Path)
     return parser
 
 
@@ -81,6 +168,7 @@ def _settings(args: argparse.Namespace) -> AcquisitionSettings:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    progress: FrameProgress | None = None
     try:
         if args.command == "build-rankings":
             rankings = build_rankings_from_cache(
@@ -107,16 +195,70 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"warnings={len(result.warnings)} sha256={sha256}"
             )
             return 0
+        if args.command == "render":
+            settings = load_render_settings(
+                args.render_config,
+                args.preset,
+                visible_drivers=args.drivers,
+                width=args.width,
+                height=args.height,
+                fps=args.fps,
+            )
+            timing_overrides = {
+                field: getattr(args, option)
+                for field, option in (
+                    ("intro_seconds", "intro_seconds"),
+                    ("transition_seconds", "transition_seconds"),
+                    ("settle_seconds", "settle_seconds"),
+                    ("final_hold_seconds", "final_hold_seconds"),
+                    ("fade_seconds", "fade_seconds"),
+                )
+                if getattr(args, option) is not None
+            }
+            if timing_overrides:
+                settings = replace(settings, **timing_overrides)
+            inputs = load_render_inputs(
+                args.rankings,
+                args.identities,
+                args.assets_root,
+                args.asset_manifest,
+                args.start_season,
+                args.end_season,
+            )
+            timeline = build_timeline(inputs, settings)
+            renderer = FrameRenderer(settings, inputs, args.assets_root)
+            manifest_path = args.manifest or args.output.with_suffix(".manifest.json")
+            _print_render_plan(args, settings, inputs, timeline.frame_count)
+            print("starting FFmpeg encoding...", flush=True)
+            progress = FrameProgress()
+            manifest = render_video(
+                args.output,
+                manifest_path,
+                settings,
+                inputs,
+                timeline,
+                renderer,
+                progress=progress,
+            )
+            print(
+                f"saved {args.output} frames={timeline.frame_count} "
+                f"sha256={manifest['output']['sha256']} manifest={manifest_path}"
+            )
+            return 0
         settings = _settings(args)
         store = CacheStore(settings.cache_dir)
         return _fetch_seasons(args, settings, store)
     except (
         AcquisitionError,
         IdentityValidationError,
+        RenderValidationError,
         SourceValidationError,
+        VideoExportError,
         ValueError,
         OSError,
     ) as error:
+        if progress is not None:
+            progress.finish_line()
         print(f"error: {error}", file=sys.stderr)
         return 1
 
@@ -143,6 +285,23 @@ def _fetch_seasons(
         print(f"error: {len(failures)} season(s) failed", file=sys.stderr)
         return 1
     return 0
+
+
+def _print_render_plan(
+    args: argparse.Namespace,
+    settings: object,
+    inputs: object,
+    frame_count: int,
+) -> None:
+    snapshots = inputs.snapshots
+    duration = frame_count / settings.fps
+    print("render plan:")
+    print(f"  preset: {settings.preset}")
+    print(f"  seasons: {snapshots[0]['season']}–{snapshots[-1]['season']}")
+    print(f"  output: {args.output}")
+    print(f"  video: {settings.width}x{settings.height} at {settings.fps} FPS")
+    print(f"  visible drivers: {settings.visible_drivers}")
+    print(f"  frames: {frame_count} ({duration:.2f} seconds)", flush=True)
 
 
 if __name__ == "__main__":

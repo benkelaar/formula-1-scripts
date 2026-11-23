@@ -87,3 +87,39 @@ fallback with a warning.
 
 Asset sources and redistribution terms are recorded in
 `assets/flags/LICENSE.md` and `assets/fonts/LICENSE.md`.
+
+## Install FFmpeg
+
+Install a Windows FFmpeg distribution containing `ffmpeg.exe` and
+`ffprobe.exe`, add its `bin` directory to `PATH`, then open a new PowerShell
+window and verify:
+
+```powershell
+ffmpeg -version
+ffprobe -version
+```
+
+## Render the animation
+
+Build rankings and identities first, then make a quick selected-season preview:
+
+```powershell
+uv run f1-alltime render --preset preview --drivers 10 --from 2015 --to 2025 --output output/preview.mp4
+```
+
+Render the complete production configuration with:
+
+```powershell
+uv run f1-alltime render --preset production --drivers 15 --output output/all-time.mp4
+```
+
+`--drivers` defaults to 15. Counts that cannot fit legibly at the selected
+resolution fail before FFmpeg starts. Resolution, FPS, and phase timings also
+have CLI overrides; see `uv run f1-alltime render --help`.
+
+Rendering is offline and streams frames without writing a PNG sequence. The
+MP4 and adjacent `.manifest.json` are published only after encoding succeeds;
+validation or encoding failure preserves existing outputs. The manifest records
+input and asset hashes, resolved settings, frame details, encoder version, and
+output SHA-256. Identical inputs reproduce the same frame sequence, while MP4
+bytes may differ between FFmpeg builds.

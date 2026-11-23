@@ -1,0 +1,33 @@
+schema_version = 1
+
+[common]
+visible_drivers = 15
+overscan = 3
+background = "#07111F"
+primary_text = "#F6F1E7"
+secondary_text = "#91A0B5"
+accent = "#D52B3F"
+font_path = "assets/fonts/AtkinsonHyperlegibleNext-Variable.ttf"
+ffmpeg = "ffmpeg"
+crf = 18
+encoder_preset = "medium"
+
+[presets.preview]
+width = 1280
+height = 720
+fps = 30
+intro_seconds = 0.5
+transition_seconds = 0.45
+settle_seconds = 0.15
+final_hold_seconds = 1.5
+fade_seconds = 0.3
+
+[presets.production]
+width = 1920
+height = 1080
+fps = 60
+intro_seconds = 2.0
+transition_seconds = 1.0
+settle_seconds = 0.45
+final_hold_seconds = 8.0
+fade_seconds = 0.6
