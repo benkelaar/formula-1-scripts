@@ -6,6 +6,9 @@
 - Revisit an interactive web application after the reusable data pipeline is
   stable.
 
+- Verify historical coverage and record definitions for poles, entries, and
+  finishes before publishing leaderboards.
+
 ## Done
 
 - Added the repository development workflow.
@@ -33,3 +36,4 @@
 - Added render-plan and throttled completed-frame progress reporting.
 - Made failed and interrupted renders reliably stop FFmpeg before temporary
   output cleanup, preserving the original render error.
+- Added Jolpica acquisition for race results, qualifying, and current-season drivers.

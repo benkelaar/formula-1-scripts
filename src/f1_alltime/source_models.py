@@ -21,6 +21,20 @@ def _non_negative_int(value: Any, field: str) -> int:
     return parsed
 
 
+def mrdata_object(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("MRData"), dict):
+        raise SourceValidationError("response must contain an MRData object")
+    return payload["MRData"]
+
+
+def pagination(payload: Any) -> tuple[int, int]:
+    mrdata = mrdata_object(payload)
+    return (
+        _non_negative_int(mrdata.get("total"), "MRData.total"),
+        _non_negative_int(mrdata.get("offset"), "MRData.offset"),
+    )
+
+
 @dataclass(frozen=True)
 class ParsedPage:
     payload: dict[str, Any]
@@ -34,13 +48,9 @@ class ParsedPage:
 def parse_page(payload: Any, requested_season: int) -> ParsedPage:
     """Validate one Jolpica page and expose its pagination data."""
 
-    if not isinstance(payload, dict) or not isinstance(payload.get("MRData"), dict):
-        raise SourceValidationError("response must contain an MRData object")
-
-    mrdata = payload["MRData"]
-    total = _non_negative_int(mrdata.get("total"), "MRData.total")
+    mrdata = mrdata_object(payload)
+    total, offset = pagination(payload)
     limit = _non_negative_int(mrdata.get("limit"), "MRData.limit")
-    offset = _non_negative_int(mrdata.get("offset"), "MRData.offset")
     table = mrdata.get("StandingsTable")
     if not isinstance(table, dict):
         raise SourceValidationError("response must contain a StandingsTable object")

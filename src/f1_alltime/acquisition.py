@@ -7,13 +7,13 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
 import httpx
 
 from . import __version__
 from .config import AcquisitionSettings
-from .source_models import ParsedPage, assemble_pages, parse_page
+from .source_models import SourceValidationError, assemble_pages, mrdata_object, pagination, parse_page
 
 
 class AcquisitionError(RuntimeError):
@@ -26,8 +26,31 @@ class FetchedSeason:
     payload: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class FetchedDrivers:
+    season: int
+    drivers: list[dict[str, Any]]
+
+
+Page = TypeVar("Page")
+
+
+def _response_table(payload: Any, key: str) -> dict[str, Any]:
+    table = mrdata_object(payload).get(key)
+    if not isinstance(table, dict):
+        raise SourceValidationError(f"response must contain a {key} object")
+    return table
+
+
+def _records(container: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    rows = container.get(key)
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise SourceValidationError(f"{key} must be a list of objects")
+    return rows
+
+
 class JolpicaClient:
-    """Small synchronous client for the driver standings endpoint."""
+    """Synchronous client for Jolpica standings and driver-record sources."""
 
     def __init__(
         self,
@@ -67,36 +90,118 @@ class JolpicaClient:
     def fetch_season(self, season: int) -> FetchedSeason:
         """Fetch and assemble every standings page for one season."""
 
+        self._validate_season(season)
+        pages = self._fetch_pages(
+            f"{season}/driverstandings",
+            lambda payload: parse_page(payload, season),
+            lambda page: len(page.standings),
+        )
+        return FetchedSeason(season=season, payload=assemble_pages(pages, season))
+
+    def fetch_race_results(self, season: int) -> list[dict[str, Any]]:
+        """Fetch Grand Prix results, keeping status, grid, and classification as reported."""
+
+        return self._fetch_races(season, "results", "Results")
+
+    def fetch_qualifying_results(self, season: int) -> list[dict[str, Any]]:
+        """Fetch Grand Prix qualifying results; empty means no source rows, not zero poles."""
+
+        return self._fetch_races(season, "qualifying", "QualifyingResults")
+
+    def fetch_current_drivers(self) -> FetchedDrivers:
+        """Fetch drivers returned by Jolpica for its current season."""
+
+        def parse(payload: Any) -> FetchedDrivers:
+            table = _response_table(payload, "DriverTable")
+            try:
+                season = int(table["season"])
+                self._validate_season(season)
+            except (KeyError, ValueError, TypeError) as error:
+                raise SourceValidationError("DriverTable must identify a valid season") from error
+            return FetchedDrivers(season, _records(table, "Drivers"))
+
+        pages = self._fetch_pages("current/drivers", parse, lambda page: len(page.drivers))
+        season = pages[0].season
+        if any(page.season != season for page in pages):
+            raise SourceValidationError("current season changed between responses")
+        return FetchedDrivers(season, [driver for page in pages for driver in page.drivers])
+
+    def _fetch_races(
+        self, season: int, endpoint: str, results_key: str
+    ) -> list[dict[str, Any]]:
+        self._validate_season(season)
+
+        def parse(payload: Any) -> list[dict[str, Any]]:
+            table = _response_table(payload, "RaceTable")
+            if str(table.get("season")) != str(season):
+                raise SourceValidationError(
+                    f"requested season {season}, received {table.get('season')!r}"
+                )
+            return _records(table, "Races")
+
+        pages = self._fetch_pages(
+            f"{season}/{endpoint}",
+            parse,
+            lambda races: sum(len(_records(race, results_key)) for race in races),
+        )
+        by_round: dict[int, dict[str, Any]] = {}
+        for page in pages:
+            for race in page:
+                try:
+                    round_number = int(race["round"])
+                    if round_number < 1:
+                        raise ValueError
+                except (KeyError, TypeError, ValueError) as error:
+                    raise SourceValidationError("race must identify a valid round") from error
+                if str(race.get("season")) != str(season):
+                    raise SourceValidationError("race season does not match the requested season")
+                metadata = {key: value for key, value in race.items() if key != results_key}
+                combined = by_round.setdefault(round_number, {**metadata, results_key: []})
+                if any(combined.get(key) != value for key, value in metadata.items()):
+                    raise SourceValidationError(f"race metadata changed for round {round_number}")
+                combined[results_key].extend(race[results_key])
+        return list(by_round.values())
+
+    @staticmethod
+    def _validate_season(season: int) -> None:
         if season < 1950:
             raise ValueError("Formula 1 seasons start in 1950")
-        pages: list[ParsedPage] = []
+
+    def _fetch_pages(
+        self, endpoint: str, parse: Callable[[Any], Page], row_count: Callable[[Page], int]
+    ) -> list[Page]:
+        pages: list[Page] = []
         offset = 0
+        expected_total: int | None = None
         while True:
-            response = self._request(season, offset)
+            response = self._request(endpoint, offset)
             try:
                 payload = response.json()
             except ValueError as error:
                 raise AcquisitionError(
                     f"invalid JSON returned by {response.request.url}"
                 ) from error
-            page = parse_page(payload, season)
-            if page.offset != offset:
+            total, received_offset = pagination(payload)
+            if received_offset != offset:
                 raise AcquisitionError(
-                    f"requested offset {offset}, received offset {page.offset}"
+                    f"requested offset {offset}, received offset {received_offset}"
                 )
+            if expected_total is not None and total != expected_total:
+                raise SourceValidationError("pagination total changed between responses")
+            expected_total = total
+            page = parse(payload)
             pages.append(page)
-            collected = sum(len(item.standings) for item in pages)
-            if collected >= page.total:
-                break
-            if not page.standings:
+            count = row_count(page)
+            if offset + count == total:
+                return pages
+            if offset + count > total:
+                raise SourceValidationError("response contains more rows than advertised")
+            if not count:
                 raise AcquisitionError("pagination returned an empty page before completion")
-            offset += len(page.standings)
+            offset += count
 
-        assembled = assemble_pages(pages, season)
-        return FetchedSeason(season=season, payload=assembled)
-
-    def _request(self, season: int, offset: int) -> httpx.Response:
-        url = f"{self.settings.base_url.rstrip('/')}/{season}/driverstandings/"
+    def _request(self, endpoint: str, offset: int) -> httpx.Response:
+        url = f"{self.settings.base_url.rstrip('/')}/{endpoint}/"
         params = {"limit": self.settings.page_size, "offset": offset}
         last_error: Exception | None = None
         for attempt in range(1, self.settings.max_attempts + 1):
